@@ -92,5 +92,6 @@ done:
     if (cam) {
         mosaico_camera_stop_stream(cam);
         mosaico_camera_close(cam);
+        mosaico_camera_del(cam);
     }
 }

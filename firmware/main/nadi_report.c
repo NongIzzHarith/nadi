@@ -24,6 +24,27 @@ static const char *TAG = "NADI_RPT";
 #define NADI_STATUS_URL "https://earthquake-engines-assignments-reputation.trycloudflare.com/status"
 #define REPORT_EVERY_MS 1000
 
+static bool s_snap_requested;
+static char s_resp_buf[128];
+static size_t s_resp_len;
+
+static esp_err_t http_ev(esp_http_client_event_t *evt)
+{
+    if (evt->event_id == HTTP_EVENT_ON_DATA && evt->data && evt->data_len > 0) {
+        size_t avail = sizeof(s_resp_buf) - 1 - s_resp_len;
+        size_t copy = (size_t)evt->data_len < avail ? (size_t)evt->data_len : avail;
+        if (copy > 0) {
+            memcpy(s_resp_buf + s_resp_len, evt->data, copy);
+            s_resp_len += copy;
+            s_resp_buf[s_resp_len] = '\0';
+        }
+        if (strstr(s_resp_buf, "\"snap\":true") != NULL) {
+            s_snap_requested = true;
+        }
+    }
+    return ESP_OK;
+}
+
 static esp_http_client_handle_t make_client(void)
 {
     esp_http_client_config_t cfg = {
@@ -34,6 +55,7 @@ static esp_http_client_handle_t make_client(void)
         .buffer_size_tx = 1024,
         .keep_alive_enable = true,
         .crt_bundle_attach = esp_crt_bundle_attach,
+        .event_handler = http_ev,
     };
     esp_http_client_handle_t c = esp_http_client_init(&cfg);
     if (c) {
@@ -85,6 +107,9 @@ static void report_task(void *arg)
                          m.imu_ok ? "true" : "false", m.cpr_active ? "true" : "false",
                          m.paused ? "true" : "false", m.rate_per_min, (unsigned long)m.pushes,
                          m.fall_alert ? "true" : "false");
+        s_resp_len = 0;
+        s_resp_buf[0] = '\0';
+        s_snap_requested = false;
         esp_http_client_set_post_field(client, body, n);
         esp_err_t err = esp_http_client_perform(client);
         if (err != ESP_OK) {
@@ -95,6 +120,11 @@ static void report_task(void *arg)
             client = NULL;
         } else {
             failures = 0;
+            if (s_snap_requested) {
+                s_snap_requested = false;
+                ESP_LOGI(TAG, "remote scene photo requested by ranger");
+                nadi_camera_snap();
+            }
         }
     }
 }

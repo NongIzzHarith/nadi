@@ -69,6 +69,7 @@ function freshState() {
     log: [],               // handover timeline
     photo: null,           // latest scene JPEG from the device camera
     photoAt: null,
+    snapRequested: false,
     handoff: null,         // { generatedAt, source, bullets: string[] }
     handoffBusy: false,
   };
@@ -278,6 +279,13 @@ const server = http.createServer(async (req, res) => {
   try {
     if (req.method === "POST" && url.pathname === "/status") {
       ingest(JSON.parse(await readBody(req)));
+      const snap = state.snapRequested;
+      if (snap) state.snapRequested = false;
+      return send(res, 200, snap ? { ok: true, snap: true } : { ok: true });
+    }
+    if (req.method === "POST" && url.pathname === "/api/snap") {
+      state.snapRequested = true;
+      addLog("Scene photo requested from Ranger View");
       return send(res, 200, { ok: true });
     }
     if (req.method === "POST" && url.pathname === "/photo") {
@@ -390,10 +398,15 @@ ol{list-style:none;padding:0;margin:0}li{padding:8px 0;border-bottom:1px solid #
  <ul id="handoffBullets"></ul>
  <p id="handoffEmpty" class="sub" style="margin-top:6px">Auto-generates when a CPR run ends, or click "Generate Paramedic Handoff" anytime.</p>
 </div>
-<div class="grid" style="grid-template-columns:minmax(0,1fr) minmax(0,1fr)"><div class="card"><div class="k" style="margin-bottom:8px">Scene photo</div><img id="photo" alt="No photo yet" style="width:100%;border-radius:8px;display:none"><p id="nophoto" class="sub">No photo yet. One is taken when a fall is detected.</p></div><div class="card"><div class="k" style="margin-bottom:8px">Handover timeline</div><ol id="log"></ol></div></div>
+<div class="grid" style="grid-template-columns:minmax(0,1fr) minmax(0,1fr)"><div class="card"><div class="handoff-head"><div class="k">Scene photo</div><button id="btnSnap" onclick="takePhoto()">Take Scene Photo</button></div><img id="photo" alt="No photo yet" style="width:100%;border-radius:8px;display:none"><p id="nophoto" class="sub">No photo yet. Click "Take Scene Photo" or trigger a fall alert.</p></div><div class="card"><div class="k" style="margin-bottom:8px">Handover timeline</div><ol id="log"></ol></div></div>
 <script>
 const $=id=>document.getElementById(id);
 const esc=s=>String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;');
+async function takePhoto(){
+ const b=$('btnSnap'); b.disabled=true; b.textContent='Capturing...';
+ try{ await fetch('/api/snap',{method:'POST'}); }
+ finally{ setTimeout(()=>{ b.disabled=false; b.textContent='Take Scene Photo'; }, 5000); }
+}
 async function genHandoff(){
  const b=$('btnHandoff'); b.disabled=true; b.textContent='Generating...';
  try{ await fetch('/api/handoff',{method:'POST'}); await tick(); }
