@@ -53,15 +53,27 @@ function mataSummary() {
 }
 
 const PORT = Number(process.env.PORT || 8787);
-const state = {
-  updatedAt: null,
-  device: null,          // last raw status from the device
-  cprStartedAt: null,
-  totalPushes: 0,
-  log: [],               // handover timeline
-  photo: null,           // latest scene JPEG from the device camera
-  photoAt: null,
-};
+function freshState() {
+  return {
+    updatedAt: null,
+    device: null,          // last raw status from the device
+    cprStartedAt: null,
+    fallDetectedAt: null,
+    totalPushes: 0,
+    bpmSum: 0,
+    bpmCount: 0,
+    pauseStartedAt: null,
+    totalPausedMs: 0,
+    longestPauseMs: 0,
+    pauseCount: 0,
+    log: [],               // handover timeline
+    photo: null,           // latest scene JPEG from the device camera
+    photoAt: null,
+    handoff: null,         // { generatedAt, source, bullets: string[] }
+    handoffBusy: false,
+  };
+}
+const state = freshState();
 
 const now = () => new Date();
 const hhmmss = (d) => d.toLocaleTimeString("en-GB", { hour12: false, timeZone: "Asia/Kuala_Lumpur" });
@@ -71,36 +83,143 @@ const addLog = (text) => {
   console.log(`[${hhmmss(now())}] ${text}`);
 };
 
+function metricsSnapshot() {
+  const tNow = Date.now();
+  const activePauseMs = state.pauseStartedAt ? Math.max(0, tNow - state.pauseStartedAt.getTime()) : 0;
+  const totalPausedSec = Math.round((state.totalPausedMs + activePauseMs) / 1000);
+  const longestPauseSec = Math.round(Math.max(state.longestPauseMs, activePauseMs) / 1000);
+  const avgBpm = state.bpmCount ? Math.round(state.bpmSum / state.bpmCount) : null;
+  const durationSec = state.cprStartedAt ? Math.max(0, Math.floor((tNow - state.cprStartedAt.getTime()) / 1000)) : 0;
+  return { avgBpm, totalPausedSec, longestPauseSec, pauseCount: state.pauseCount, durationSec };
+}
+
+function fallbackHandoff(m) {
+  const mins = Math.floor(m.durationSec / 60);
+  const secs = String(m.durationSec % 60).padStart(2, "0");
+  const quality = m.avgBpm == null ? "No compressions recorded yet"
+    : m.avgBpm < 100 ? `Average ${m.avgBpm} BPM (below 100–120 target)`
+    : m.avgBpm > 120 ? `Average ${m.avgBpm} BPM (above 100–120 target)`
+    : `Average ${m.avgBpm} BPM (within 100–120 AHA target)`;
+  const trigger = state.fallDetectedAt
+    ? `Triggered after fall detected at ${hhmmss(state.fallDetectedAt)}${state.photo ? " (scene photo captured)" : ""}.`
+    : "Manual CPR coaching session (no fall alert).";
+  return [
+    `Duration & Trigger: ${mins}:${secs} elapsed CPR · ${state.totalPushes} total compressions. ${trigger}`,
+    `Compression Quality: ${quality}.`,
+    `Hands-Off Time: ${m.totalPausedSec}s total idle across ${m.pauseCount} pause(s); longest single interruption ${m.longestPauseSec}s.`,
+    `Status for EMS: ${state.device?.cpr_active ? (state.device.paused ? "Compressions currently paused — rescuer alerted." : `CPR active at ${state.device.rate_per_min}/min.`) : "Session ended; ready for paramedic takeover and AED assessment."}`,
+  ];
+}
+
+async function generateHandoff() {
+  if (state.handoffBusy) return state.handoff;
+  state.handoffBusy = true;
+  const m = metricsSnapshot();
+  try {
+    if (!OPENAI_KEY) {
+      state.handoff = { generatedAt: now().toISOString(), source: "telemetry", bullets: fallbackHandoff(m) };
+      return state.handoff;
+    }
+    const payload = {
+      duration_sec: m.durationSec,
+      total_pushes: state.totalPushes,
+      avg_bpm: m.avgBpm,
+      current_bpm: state.device?.rate_per_min ?? null,
+      cpr_active: !!state.device?.cpr_active,
+      currently_paused: !!state.device?.paused,
+      pause_count: m.pauseCount,
+      total_hands_off_sec: m.totalPausedSec,
+      longest_pause_sec: m.longestPauseSec,
+      fall_detected: !!state.fallDetectedAt,
+      scene_photo_captured: !!state.photo,
+      recent_events: state.log.slice(-10),
+    };
+    const r = await fetch("https://api.openai.com/v1/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${OPENAI_KEY}` },
+      body: JSON.stringify({
+        model: VISION_MODEL,
+        response_format: { type: "json_object" },
+        max_tokens: 240,
+        messages: [{
+          role: "system",
+          content: "You are an emergency EMS handover assistant. Return ONLY JSON {\"bullets\": [\"...\", \"...\", \"...\", \"...\"]} with exactly 4 crisp clinical bullets for arriving paramedics: 1) Total CPR duration, push count & trigger (fall/manual), 2) Compression quality (average BPM vs 100-120 target), 3) Hands-off idle time & longest pause, 4) Concise handover note. Use ONLY the provided numbers; never invent vitals or symptoms.",
+        }, {
+          role: "user",
+          content: JSON.stringify(payload),
+        }],
+      }),
+    });
+    if (!r.ok) throw new Error(`handoff ${r.status}`);
+    const j = JSON.parse((await r.json()).choices[0].message.content);
+    const bullets = Array.isArray(j.bullets) && j.bullets.length ? j.bullets.slice(0, 4).map(String) : fallbackHandoff(m);
+    state.handoff = { generatedAt: now().toISOString(), source: "ai", bullets };
+    addLog("Paramedic handoff summary generated");
+    return state.handoff;
+  } catch (e) {
+    console.log(`[nadi] handoff fallback: ${e.message}`);
+    state.handoff = { generatedAt: now().toISOString(), source: "telemetry", bullets: fallbackHandoff(m) };
+    return state.handoff;
+  } finally {
+    state.handoffBusy = false;
+  }
+}
+
 // Turn each device status into timeline events by comparing with the previous one.
 function ingest(s) {
   const prev = state.device || {};
-  if (s.fall_alert && !prev.fall_alert) addLog("Fall detected: drop, impact, then no movement");
+  const t = now();
+  if (s.fall_alert && !prev.fall_alert) {
+    state.fallDetectedAt = state.fallDetectedAt || t;
+    addLog("Fall detected: drop, impact, then no movement");
+  }
   if (s.cpr_active && !prev.cpr_active) {
-    state.cprStartedAt = state.cprStartedAt || now();
+    state.cprStartedAt = state.cprStartedAt || t;
     addLog("CPR started");
   }
-  if (s.paused && !prev.paused) addLog("CPR paused");
+  if (s.paused && !prev.paused) {
+    state.pauseStartedAt = t;
+    state.pauseCount += 1;
+    addLog("CPR paused");
+  }
+  if ((!s.paused || !s.cpr_active) && state.pauseStartedAt) {
+    const dur = Math.max(0, t.getTime() - state.pauseStartedAt.getTime());
+    state.totalPausedMs += dur;
+    if (dur > state.longestPauseMs) state.longestPauseMs = dur;
+    state.pauseStartedAt = null;
+  }
   if (!s.paused && prev.paused && s.cpr_active) addLog(`CPR resumed at ${s.rate_per_min}/min`);
-  if (!s.cpr_active && prev.cpr_active) addLog(`CPR run ended after ${prev.pushes} pushes`);
+  if (s.cpr_active && !s.paused && s.rate_per_min > 0) {
+    state.bpmSum += s.rate_per_min;
+    state.bpmCount += 1;
+  }
   if (s.cpr_active && s.pushes > (prev.pushes || 0)) state.totalPushes += s.pushes - (prev.pushes || 0);
+  if (!s.cpr_active && prev.cpr_active) {
+    addLog(`CPR run ended after ${prev.pushes} pushes`);
+    if (state.totalPushes > 0) void generateHandoff();
+  }
   state.device = s;
-  state.updatedAt = now();
+  state.updatedAt = t;
 }
 
 function summary() {
   const d = state.device;
   if (!d) return "No data from the Nadi device yet.";
+  const m = metricsSnapshot();
   const ageS = Math.round((now() - state.updatedAt) / 1000);
   const parts = [];
   if (ageS > 5) parts.push(`Warning: last device update was ${ageS} seconds ago.`);
   if (d.fall_alert) parts.push("A fall was just detected and the person has not moved since.");
   if (d.cpr_active) {
-    const mins = state.cprStartedAt ? ((now() - state.cprStartedAt) / 60000).toFixed(1) : "?";
+    const mins = (m.durationSec / 60).toFixed(1);
     const verdict = d.rate_per_min < 100 ? "too slow, target is 100 to 120" : d.rate_per_min > 120 ? "too fast, target is 100 to 120" : "good, within 100 to 120";
     parts.push(`CPR in progress for ${mins} minutes. Current rate ${d.rate_per_min} per minute (${verdict}). ${d.pushes} pushes in this run, ${state.totalPushes} in total.`);
     if (d.paused) parts.push("The rescuer has PAUSED compressions. Tell them to continue immediately.");
   } else if (!d.fall_alert) {
     parts.push(state.totalPushes ? `CPR is not active right now. ${state.totalPushes} pushes done so far.` : "No CPR or fall detected.");
+  }
+  if (m.avgBpm != null || m.pauseCount > 0) {
+    parts.push(`Session clinical stats: average ${m.avgBpm ?? "--"} BPM, ${m.totalPausedSec}s total hands-off time across ${m.pauseCount} pause(s), longest pause ${m.longestPauseSec}s.`);
   }
   const recent = state.log.slice(-6).map((e) => `${hhmmss(new Date(e.at))} ${e.text}`).join("; ");
   if (recent) parts.push(`Recent events: ${recent}.`);
@@ -208,7 +327,18 @@ const server = http.createServer(async (req, res) => {
       if (!out || (Array.isArray(out) && !out.length)) { res.writeHead(202); return res.end(); }
       return send(res, 200, out);
     }
-    if (url.pathname === "/api/state") { const { photo, ...rest } = state; return send(res, 200, { ...rest, hasPhoto: !!photo, summary: summary() }); }
+    if (req.method === "POST" && url.pathname === "/api/handoff") {
+      const h = await generateHandoff();
+      return send(res, 200, h);
+    }
+    if (req.method === "POST" && url.pathname === "/api/reset") {
+      Object.assign(state, freshState());
+      return send(res, 200, { ok: true });
+    }
+    if (url.pathname === "/api/state") {
+      const { photo, ...rest } = state;
+      return send(res, 200, { ...rest, metrics: metricsSnapshot(), hasPhoto: !!photo, summary: summary() });
+    }
     if (url.pathname === "/") return send(res, 200, DASHBOARD, "text/html; charset=utf-8");
     send(res, 404, { error: "not found" });
   } catch (e) {
@@ -222,27 +352,62 @@ const DASHBOARD = `<!doctype html><html><head><meta charset="utf-8"><meta name="
 <style>
 :root{--bg:#0f1716;--panel:#162120;--fg:#e4eeec;--muted:#93a7a4;--ok:#2cc4b3;--warn:#f2b84b;--bad:#ff6b57}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.5 system-ui,sans-serif;padding:24px max(16px,env(safe-area-inset-left))}
-h1{margin:0 0 4px;font-size:22px}.sub{color:var(--muted);margin:0 0 20px}
-.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:14px;margin-bottom:20px}
-.card{background:var(--panel);border-radius:12px;padding:18px}.k{color:var(--muted);font-size:13px;text-transform:uppercase;letter-spacing:.06em}
-.v{font-size:44px;font-weight:700;font-variant-numeric:tabular-nums}.v small{font-size:16px;color:var(--muted);font-weight:400}
-.pill{display:inline-block;padding:4px 12px;border-radius:999px;font-weight:600}
+.top{display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap;margin-bottom:20px}
+h1{margin:0 0 4px;font-size:22px}.sub{color:var(--muted);margin:0}
+.actions{display:flex;gap:10px;align-items:center}
+button{background:#1f3330;color:#d6f5ef;border:1px solid #2d554f;border-radius:10px;padding:9px 14px;font:600 14px system-ui,sans-serif;cursor:pointer}
+button:hover{background:#274440}button.primary{background:#0d9488;border-color:#2dd4bf;color:#05221f}button.primary:hover{background:#14b8a6}
+button:disabled{opacity:.55;cursor:wait}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:14px;margin-bottom:18px}
+.card{background:var(--panel);border-radius:12px;padding:18px;border:1px solid #223230}.k{color:var(--muted);font-size:12px;text-transform:uppercase;letter-spacing:.08em;font-weight:600}
+.v{font-size:40px;font-weight:700;font-variant-numeric:tabular-nums;margin-top:4px}.v small{font-size:15px;color:var(--muted);font-weight:400}
+.pill{display:inline-block;padding:4px 12px;border-radius:999px;font-weight:600;font-size:14px}
 .ok{background:#2cc4b333;color:var(--ok)}.warn{background:#f2b84b33;color:var(--warn)}.bad{background:#ff6b5733;color:var(--bad)}
+.handoff{border-color:#2cc4b355;background:linear-gradient(135deg,#132624,#162120);margin-bottom:18px}
+.handoff-head{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:10px}
+.handoff ul{margin:8px 0 0;padding-left:20px}.handoff li{margin:6px 0;color:#e6f4f1;line-height:1.45}
+.mini-stats{display:flex;gap:18px;flex-wrap:wrap;margin-top:6px;font-size:14px;color:var(--muted)}.mini-stats b{color:var(--fg)}
 ol{list-style:none;padding:0;margin:0}li{padding:8px 0;border-bottom:1px solid #2a3a38;font-variant-numeric:tabular-nums}li b{color:var(--muted);font-weight:500;margin-right:10px}
 </style></head><body>
-<h1>Nadi Ranger View</h1><p class="sub" id="age">Waiting for device...</p>
+<div class="top">
+ <div><h1>Nadi Ranger View</h1><p class="sub" id="age">Waiting for device...</p></div>
+ <div class="actions">
+  <button class="primary" id="btnHandoff" onclick="genHandoff()">Generate Paramedic Handoff</button>
+  <button onclick="resetSession()">Reset Session</button>
+ </div>
+</div>
 <div class="grid">
- <div class="card"><div class="k">Status</div><div class="v" style="font-size:26px;margin-top:8px"><span id="status" class="pill warn">No data</span></div></div>
- <div class="card"><div class="k">Compression rate</div><div class="v"><span id="rate">--</span> <small>/min (target 100-120)</small></div></div>
+ <div class="card"><div class="k">Status</div><div class="v" style="font-size:24px;margin-top:10px"><span id="status" class="pill warn">No data</span></div></div>
+ <div class="card"><div class="k">Compression rate</div><div class="v"><span id="rate">--</span> <small>/min (100–120)</small></div></div>
  <div class="card"><div class="k">Pushes</div><div class="v"><span id="pushes">0</span> <small>total</small></div></div>
  <div class="card"><div class="k">CPR time</div><div class="v"><span id="dur">0:00</span></div></div>
+</div>
+<div class="card handoff">
+ <div class="handoff-head">
+  <div><div class="k">Automated Paramedic Handoff Summary</div><div class="mini-stats"><span>Avg BPM: <b id="avgBpm">--</b></span><span>Hands-off: <b id="pausedSec">0s</b></span><span>Longest pause: <b id="longestPause">0s</b></span></div></div>
+  <span id="handoffBadge" class="pill ok" style="display:none"></span>
+ </div>
+ <ul id="handoffBullets"></ul>
+ <p id="handoffEmpty" class="sub" style="margin-top:6px">Auto-generates when a CPR run ends, or click "Generate Paramedic Handoff" anytime.</p>
 </div>
 <div class="grid" style="grid-template-columns:minmax(0,1fr) minmax(0,1fr)"><div class="card"><div class="k" style="margin-bottom:8px">Scene photo</div><img id="photo" alt="No photo yet" style="width:100%;border-radius:8px;display:none"><p id="nophoto" class="sub">No photo yet. One is taken when a fall is detected.</p></div><div class="card"><div class="k" style="margin-bottom:8px">Handover timeline</div><ol id="log"></ol></div></div>
 <script>
 const $=id=>document.getElementById(id);
+const esc=s=>String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;');
+async function genHandoff(){
+ const b=$('btnHandoff'); b.disabled=true; b.textContent='Generating...';
+ try{ await fetch('/api/handoff',{method:'POST'}); await tick(); }
+ finally{ b.disabled=false; b.textContent='Generate Paramedic Handoff'; }
+}
+async function resetSession(){
+ await fetch('/api/reset',{method:'POST'}); window.__pa=null; $('photo').style.display='none'; $('nophoto').style.display='block'; await tick();
+}
 async function tick(){
  try{
-  const s=await (await fetch('/api/state')).json(); const d=s.device;
+  const s=await (await fetch('/api/state')).json(); const d=s.device; const m=s.metrics||{};
+  $('avgBpm').textContent=m.avgBpm!=null?m.avgBpm+' /min':'--';
+  $('pausedSec').textContent=(m.totalPausedSec||0)+'s';
+  $('longestPause').textContent=(m.longestPauseSec||0)+'s';
   if(d){
    const age=Math.round((Date.now()-new Date(s.updatedAt))/1000);
    $('age').textContent= age>5 ? 'Device offline for '+age+'s' : 'Live from device';
@@ -251,10 +416,21 @@ async function tick(){
    else if(d.cpr_active){const r=d.rate_per_min;cls=r>=100&&r<=120?'ok':'warn';txt=r<100?'CPR: too slow':r>120?'CPR: too fast':'CPR: good'}
    $('status').className='pill '+cls;$('status').textContent=txt;
    $('rate').textContent=d.cpr_active?d.rate_per_min:'--';$('pushes').textContent=s.totalPushes;
-   if(s.cprStartedAt){const sec=Math.floor((Date.now()-new Date(s.cprStartedAt))/1000);$('dur').textContent=Math.floor(sec/60)+':'+String(sec%60).padStart(2,'0')}
+   const sec=m.durationSec||0;$('dur').textContent=Math.floor(sec/60)+':'+String(sec%60).padStart(2,'0');
+  } else {
+   $('age').textContent='Waiting for device...';$('status').className='pill warn';$('status').textContent='No data';
+   $('rate').textContent='--';$('pushes').textContent='0';$('dur').textContent='0:00';
+  }
+  if(s.handoff&&s.handoff.bullets&&s.handoff.bullets.length){
+   $('handoffBullets').innerHTML=s.handoff.bullets.map(b=>'<li>'+esc(b)+'</li>').join('');
+   $('handoffEmpty').style.display='none';
+   $('handoffBadge').style.display='inline-block';
+   $('handoffBadge').textContent=s.handoff.source==='ai'?'AI Clinical Summary':'Telemetry Summary';
+  } else {
+   $('handoffBullets').innerHTML='';$('handoffEmpty').style.display='block';$('handoffBadge').style.display='none';
   }
   if(s.hasPhoto&&s.photoAt!==window.__pa){window.__pa=s.photoAt;$('photo').src='/photo.jpg?'+Date.now();$('photo').style.display='block';$('nophoto').style.display='none'}
-  $('log').innerHTML=s.log.slice().reverse().map(e=>'<li><b>'+new Date(e.at).toLocaleTimeString('en-GB',{hour12:false})+'</b>'+e.text.replace(/</g,'&lt;')+'</li>').join('');
+  $('log').innerHTML=s.log.slice().reverse().map(e=>'<li><b>'+new Date(e.at).toLocaleTimeString('en-GB',{hour12:false})+'</b>'+esc(e.text)+'</li>').join('');
  }catch(e){$('age').textContent='Server unreachable'}
 }
 setInterval(tick,1000);tick();
