@@ -1,0 +1,9 @@
+server/.mcp_key
+server/*.log
+**/sdkconfig.local
+**/sdkconfig
+**/build/
+**/.tools/
+**/third_party/
+**/managed_components/
+.DS_Store

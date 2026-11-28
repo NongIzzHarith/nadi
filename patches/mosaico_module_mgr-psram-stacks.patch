@@ -1,0 +1,28 @@
+diff --git a/components/mosaico_module_mgr/mosaico_module_mgr.c b/components/mosaico_module_mgr/mosaico_module_mgr.c
+index 83ac443..8068d5d 100644
+--- a/components/mosaico_module_mgr/mosaico_module_mgr.c
++++ b/components/mosaico_module_mgr/mosaico_module_mgr.c
+@@ -1,3 +1,5 @@
++#include "esp_heap_caps.h"
++#include "freertos/idf_additions.h"
+ /*
+  * SPDX-FileCopyrightText: 2026 Espressif Systems (Shanghai) CO LTD
+  * SPDX-License-Identifier: Apache-2.0
+@@ -828,13 +830,13 @@ esp_err_t mosaico_module_mgr_init(const mosaico_module_mgr_config_t *config)
+         lifecycle_set(MANAGER_STOPPED);
+         return ret;
+     }
+-    if (xTaskCreate(event_task, "module_event", EVENT_TASK_STACK_SIZE, NULL, MANAGER_TASK_PRIORITY,
+-                    &s_manager.event_task) != pdPASS) {
++    if (xTaskCreateWithCaps(event_task, "module_event", EVENT_TASK_STACK_SIZE, NULL, MANAGER_TASK_PRIORITY,
++                    &s_manager.event_task, MALLOC_CAP_SPIRAM) != pdPASS) {
+         ret = ESP_ERR_NO_MEM;
+         goto fail;
+     }
+-    if (xTaskCreate(scan_task, "module_scan", SCAN_TASK_STACK_SIZE, NULL, MANAGER_TASK_PRIORITY,
+-                    &s_manager.scan_task) != pdPASS) {
++    if (xTaskCreateWithCaps(scan_task, "module_scan", SCAN_TASK_STACK_SIZE, NULL, MANAGER_TASK_PRIORITY,
++                    &s_manager.scan_task, MALLOC_CAP_SPIRAM) != pdPASS) {
+         xSemaphoreTake(s_manager.lock, portMAX_DELAY);
+         s_manager.scan_stop_confirmed = true;
+         xSemaphoreGive(s_manager.lock);
