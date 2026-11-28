@@ -9,6 +9,7 @@
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
 
@@ -178,8 +179,9 @@ esp_err_t stream_messages_init(void)
     if (!message_queue) {
         return ESP_ERR_NO_MEM;
     }
-    if (xTaskCreate(stream_message_task, "stream_message",
-                    STREAM_TASK_STACK_SIZE, NULL, 4, NULL) != pdPASS) {
+    if (xTaskCreateWithCaps(stream_message_task, "stream_message",
+                            STREAM_TASK_STACK_SIZE, NULL, 4, NULL,
+                            MALLOC_CAP_SPIRAM) != pdPASS) {
         vQueueDelete(message_queue);
         message_queue = NULL;
         return ESP_ERR_NO_MEM;

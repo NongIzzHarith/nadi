@@ -7,3 +7,5 @@ server/*.log
 **/third_party/
 **/managed_components/
 .DS_Store
+
+.gstack/

@@ -118,7 +118,8 @@ const TOOLS = [{
   inputSchema: { type: "object", properties: {}, additionalProperties: false },
 }];
 
-function mcp(msg) {
+function mcp(msg, scope) {
+  const tools = scope ? TOOLS.filter((t) => (scope === "mata") === (t.name === "describe_surroundings")) : TOOLS;
   const { id, method } = msg;
   if (id === undefined) return null; // notification
   if (method === "initialize") {
@@ -129,8 +130,11 @@ function mcp(msg) {
     } };
   }
   if (method === "ping") return { jsonrpc: "2.0", id, result: {} };
-  if (method === "tools/list") return { jsonrpc: "2.0", id, result: { tools: TOOLS } };
+  if (method === "tools/list") return { jsonrpc: "2.0", id, result: { tools } };
   if (method === "tools/call") {
+    if (!tools.some((t) => t.name === msg.params?.name)) {
+      return { jsonrpc: "2.0", id, error: { code: -32602, message: "Unknown tool" } };
+    }
     if (msg.params?.name === "describe_surroundings") {
       return { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: mataSummary() }] } };
     }
@@ -193,12 +197,14 @@ const server = http.createServer(async (req, res) => {
       if (!state.photo) return send(res, 404, { error: "no photo yet" });
       res.writeHead(200, { "content-type": "image/jpeg", "cache-control": "no-store" }); return res.end(state.photo);
     }
-    if (url.pathname === "/mcp") {
+    const mcpScope = { "/mcp": null, "/nadi/mcp": "nadi", "/mata/mcp": "mata" };
+    if (url.pathname in mcpScope) {
+      const scope = mcpScope[url.pathname];
       if (process.env.NADI_MCP_KEY && url.searchParams.get("key") !== process.env.NADI_MCP_KEY) return send(res, 401, { error: "bad key" });
       if (req.method === "GET") return send(res, 405, { error: "Use POST" });
       if (req.method === "DELETE") return send(res, 200, {});
       const body = JSON.parse(await readBody(req));
-      const out = Array.isArray(body) ? body.map(mcp).filter(Boolean) : mcp(body);
+      const out = Array.isArray(body) ? body.map((m) => mcp(m, scope)).filter(Boolean) : mcp(body, scope);
       if (!out || (Array.isArray(out) && !out.length)) { res.writeHead(202); return res.end(); }
       return send(res, 200, out);
     }

@@ -1062,14 +1062,8 @@ static void refresh(lv_timer_t *timer)
     bool running = state.phase == APP_RUNNING;
     bool busy = stopping || connecting;
     update_conversation_indicator(&state, connecting, stopping, running);
-    if ((bulb_state == BULB_CONNECTING || bulb_state == BULB_THINKING ||
-         bulb_state == BULB_SPEAKING) &&
-        lv_obj_has_flag(wifi_page, LV_OBJ_FLAG_HIDDEN) &&
-        lv_obj_has_flag(password_page, LV_OBJ_FLAG_HIDDEN) &&
-        lv_obj_has_flag(details_page, LV_OBJ_FLAG_HIDDEN) &&
-        lv_obj_has_flag(brightness_sheet, LV_OBJ_FLAG_HIDDEN)) {
-        lv_obj_invalidate(conversation_indicator);
-    }
+    /* Nadi: no continuous mascot animation; it is redrawn only when its state
+     * colour changes, so the screen stays quiet while the voice call runs. */
     if (busy) {
         lv_obj_add_state(action, LV_STATE_DISABLED);
     } else {

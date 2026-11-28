@@ -19,8 +19,9 @@ static const char *TAG = "NADI_RPT";
 
 /* Public address of the laptop's Nadi server (cloudflared quick tunnel).
  * If the tunnel restarts it gets a new name: update this and reflash. */
-/* Plain HTTP to the laptop on the same Wi-Fi: TLS here starved the voice call of DMA memory. */
-#define NADI_STATUS_URL "http://10.228.202.48:8787/status"
+/* Cloudflare quick tunnel to the laptop's Nadi server; works across any Wi-Fi
+ * (including client-isolated guest networks). Update if cloudflared restarts. */
+#define NADI_STATUS_URL "https://earthquake-engines-assignments-reputation.trycloudflare.com/status"
 #define REPORT_EVERY_MS 1000
 
 static esp_http_client_handle_t make_client(void)
@@ -28,8 +29,11 @@ static esp_http_client_handle_t make_client(void)
     esp_http_client_config_t cfg = {
         .url = NADI_STATUS_URL,
         .method = HTTP_METHOD_POST,
-        .timeout_ms = 3000,
+        .timeout_ms = 5000,
+        .buffer_size = 1024,
+        .buffer_size_tx = 1024,
         .keep_alive_enable = true,
+        .crt_bundle_attach = esp_crt_bundle_attach,
     };
     esp_http_client_handle_t c = esp_http_client_init(&cfg);
     if (c) {
@@ -69,7 +73,7 @@ static void report_task(void *arg)
                      (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA));
         }
 
-        if (!network_is_connected()) {
+        if (!network_is_connected() || !network_time_ready()) {
             continue;
         }
         if (!client && !(client = make_client())) {

@@ -64,6 +64,8 @@ static bool find_board(void)
 {
     mosaico_interact_config_t ic = MOSAICO_INTERACT_DEFAULT_CONFIG();
     ic.led_brightness = 255;          /* we scale colours ourselves */
+    /* Nadi only drives the 6 LEDs; skip capacitive touch FSM/ISR & internal RAM. */
+    ic.button_mode = MOSAICO_INTERACT_BUTTON_MODE_GPIO;
     if (mosaico_interact_open(&ic, &s_interact) == ESP_OK) {
         ESP_LOGI(TAG, "using Interaction Module LEDs");
         mosaico_interact_led_clear(s_interact);

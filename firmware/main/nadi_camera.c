@@ -14,7 +14,7 @@
 static const char *TAG = "NADI_CAM";
 
 /* Same server as nadi_report.c; keep the two in sync if the tunnel changes. */
-#define NADI_PHOTO_URL "http://10.228.202.48:8787/photo"
+#define NADI_PHOTO_URL "https://earthquake-engines-assignments-reputation.trycloudflare.com/photo"
 #define JPEG_QUALITY 60
 #define WARMUP_FRAMES 4          /* let auto-exposure settle */
 
@@ -24,6 +24,9 @@ static esp_err_t upload(const uint8_t *jpg, int len)
         .url = NADI_PHOTO_URL,
         .method = HTTP_METHOD_POST,
         .timeout_ms = 8000,
+        .buffer_size = 1024,
+        .buffer_size_tx = 2048,
+        .crt_bundle_attach = esp_crt_bundle_attach,
     };
     esp_http_client_handle_t c = esp_http_client_init(&cfg);
     if (!c) return ESP_ERR_NO_MEM;
